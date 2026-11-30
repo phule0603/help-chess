@@ -1,18 +1,22 @@
 // Chess Helper - Content Script
 // Đọc bàn cờ từ chess.com và hiển thị gợi ý nước đi.
 // Brilliant mode: tìm nước "!!" (hy sinh quân đúng) - chỉ hoạt động khi chơi với máy / phân tích.
+// Review mode: không gợi ý nước đi, chỉ đánh giá nước vừa đi (Best / Mistake / Blunder...) + thanh thế trận.
 
 (function () {
   'use strict';
 
   const C = window.ChessCore;
   const BD = window.BrilliantDetector;
+  const MR = window.MoveReview;
 
   // ============ STATE ============
 
   let isEnabled = true;
   let brilliantMode = false;
   let brilliantDepth = 18;
+  let reviewMode = false;
+  let reviewDepth = 14;
   let currentFen = '';
   let analysisDepth = getRandomDepth();
   let playerColor = 'white';
@@ -21,6 +25,13 @@
   let analysisSeq = 0;
   let currentAnalysis = null; // { id, fen, depth, brilliant, lines: {multipv: info} }
   let turnCache = { placement: null, turn: null };
+
+  // Review mode state
+  const REVIEW_CACHE_MAX = 400;
+  const reviewCache = new Map();       // fen -> { lines, depth }
+  const reviewTransitions = new Map(); // placement -> { beforeFen, afterFen, uci } (nước dẫn tới thế cờ)
+  let reviewLast = null;               // { fen, placement } thế cờ vừa xử lý
+  let reviewTarget = null;             // { fen, turn, transition } thế cờ đang hiển thị
 
   function getRandomDepth() {
     return Math.floor(Math.random() * 6) + 10; // 10-15
@@ -90,6 +101,7 @@
   function handleUCIOutput(line) {
     const a = currentAnalysis;
     if (!a) return;
+    if (a.review) { handleReviewOutput(a, line); return; }
 
     const info = BD.parseInfo(line);
     if (info) {
@@ -137,7 +149,8 @@
       if (!special || special.move !== bestMove) drawArrow(svg, bestMove, 'best');
       if (special) {
         drawArrow(svg, special.move, special.type);
-        drawBadge(svg, special.move.slice(2, 4), special.type === 'brilliant' ? '!!' : '!', special.type);
+        drawBadge(svg, special.move.slice(2, 4), special.type === 'brilliant' ? '!!' : '!',
+          special.type === 'brilliant' ? '#1baca6' : '#5c8bb0');
       }
     }
 
@@ -324,7 +337,21 @@
         </label>
       </div>
       <div class="ch-content">
-        <div class="ch-section">
+        <div class="ch-section ch-review-section">
+          <div class="ch-row">
+            <span class="ch-label ch-label-inline">Move review</span>
+            <label class="ch-toggle ch-toggle-review">
+              <input type="checkbox" id="ch-review">
+              <span class="ch-slider"></span>
+            </label>
+          </div>
+          <div id="ch-review-body" class="ch-review-body" hidden>
+            <div id="ch-review-result" class="ch-review-result"></div>
+            <div class="ch-label">Review depth: <span id="ch-rdepth-value">${reviewDepth}</span></div>
+            <input type="range" id="ch-rdepth" min="10" max="22" value="${reviewDepth}">
+          </div>
+        </div>
+        <div class="ch-section" id="ch-best-section">
           <div class="ch-label">Best Move</div>
           <div class="ch-best-move" id="ch-best-move">-</div>
         </div>
@@ -332,13 +359,13 @@
           <div class="ch-label">Evaluation</div>
           <div class="ch-eval" id="ch-eval">0.0</div>
         </div>
-        <div class="ch-section">
+        <div class="ch-section" id="ch-top-section">
           <div class="ch-label">Top Moves</div>
           <div class="ch-moves-list" id="ch-moves-list">
             <div class="ch-move-item">-</div>
           </div>
         </div>
-        <div class="ch-section ch-brilliant-section">
+        <div class="ch-section ch-brilliant-section" id="ch-brilliant-section">
           <div class="ch-row">
             <span class="ch-label ch-label-inline">Brilliant mode <span class="ch-bang">!!</span></span>
             <label class="ch-toggle ch-toggle-brilliant">
@@ -388,7 +415,22 @@
       if (isEnabled && brilliantActive()) { currentFen = ''; analyzePosition(); }
     });
 
+    document.getElementById('ch-review').addEventListener('change', (e) => {
+      setReviewMode(e.target.checked);
+      store({ reviewMode });
+    });
+
+    document.getElementById('ch-rdepth').addEventListener('input', (e) => {
+      reviewDepth = parseInt(e.target.value, 10);
+      document.getElementById('ch-rdepth-value').textContent = reviewDepth;
+    });
+    document.getElementById('ch-rdepth').addEventListener('change', () => {
+      store({ reviewDepth });
+      if (isEnabled && reviewMode) { currentFen = ''; analyzePosition(); }
+    });
+
     renderBrilliantSection(null);
+    applyModeLayout();
   }
 
   function store(obj) {
@@ -407,6 +449,36 @@
       clearArrows();
       updatePanel({ bestMove: '-', eval: '-', moves: [], status: 'Disabled', brilliant: null });
     }
+    positionEvalBar();
+  }
+
+  function setReviewMode(value) {
+    reviewMode = !!value;
+    const cb = document.getElementById('ch-review');
+    if (cb) cb.checked = reviewMode;
+    stopAnalysis();
+    clearArrows();
+    reviewTarget = null;
+    applyModeLayout();
+    if (reviewMode) {
+      renderReviewCard({ state: 'waiting' });
+    } else {
+      updatePanel({ eval: '-' });
+      renderBrilliantSection(null);
+    }
+    positionEvalBar();
+    currentFen = '';
+    if (isEnabled) analyzePosition();
+  }
+
+  // Review mode ẩn các phần gợi ý nước đi (best move, top moves, brilliant, depth)
+  function applyModeLayout() {
+    const hide = (id, hidden) => { const el = document.getElementById(id); if (el) el.hidden = hidden; };
+    hide('ch-review-body', !reviewMode);
+    hide('ch-best-section', reviewMode);
+    hide('ch-top-section', reviewMode);
+    hide('ch-brilliant-section', reviewMode);
+    renderBrilliantSection(undefined);
   }
 
   function setBrilliantMode(value) {
@@ -437,8 +509,8 @@
     if (!body || !box) return;
 
     body.hidden = !brilliantMode;
-    if (depthSection) depthSection.hidden = brilliantActive();
-    if (!brilliantMode) return;
+    if (depthSection) depthSection.hidden = brilliantActive() || reviewMode;
+    if (!brilliantMode || result === undefined) return;
 
     if (!brilliantAllowed()) {
       box.className = 'ch-brilliant-result ch-b-muted';
@@ -521,6 +593,8 @@
       return;
     }
 
+    if (reviewMode) { reviewPosition(read); return; }
+
     const brilliant = brilliantActive();
     const mode = getPageMode();
     const myTurn = read.turn === (playerColor === 'white' ? 'w' : 'b');
@@ -561,6 +635,204 @@
     if (score.type === 'mate') return '#' + score.value;
     const pawns = score.value / 100;
     return (pawns >= 0 ? '+' : '') + pawns.toFixed(1);
+  }
+
+  // ============ MOVE REVIEW ============
+  // Mỗi thế cờ được phân tích 1 lần (MultiPV 3) và cache theo FEN: kết quả vừa là "thế sau" của nước
+  // vừa đi, vừa là "thế trước" của nước tiếp theo.
+
+  function lruSet(map, key, value) {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > REVIEW_CACHE_MAX) map.delete(map.keys().next().value);
+  }
+
+  function cached(fen) {
+    const e = reviewCache.get(fen);
+    return e && e.depth >= reviewDepth ? e : null;
+  }
+
+  // Thế cờ mới trên bàn: tìm nước vừa đi (so với thế trước), rồi phân tích thế trước + thế sau
+  function reviewPosition(read) {
+    const pos = C.parseFen(read.fen);
+    const placement = C.placementOf(pos.board);
+    const force = currentFen === '';
+    if (!force && reviewLast && reviewLast.placement === placement) return;
+
+    let fen = read.fen;
+    let transition = null;
+    const found = reviewLast ? MR.findMove(reviewLast.fen, pos.board) : null;
+    if (found) {
+      fen = C.toFen(found.after);
+      transition = { beforeFen: C.toFen(found.before), afterFen: fen, uci: found.uci };
+      lruSet(reviewTransitions, placement, transition);
+    } else if (reviewTransitions.has(placement)) {
+      // Quay lại thế cờ đã biết (vd. lùi/tiến nước trên trang phân tích)
+      transition = reviewTransitions.get(placement);
+      fen = transition.afterFen;
+    }
+    const turn = C.parseFen(fen).turn;
+    // Lượt đi suy ra từ nước vừa đi đáng tin hơn đọc DOM
+    turnCache = { placement, turn };
+
+    reviewLast = { fen, placement };
+    currentFen = 'review:' + placement;
+    reviewTarget = { fen, turn, transition };
+
+    clearArrows();
+    renderReviewCard({ state: transition ? 'analyzing' : 'nomove' });
+
+    // Search đang chạy vẫn cần cho thế mới (thường là thế trước nước vừa đi) -> để nó chạy tiếp
+    const a = currentAnalysis;
+    const needed = [fen, transition && transition.beforeFen];
+    if (a && a.review && a.depth >= reviewDepth && needed.includes(a.fen)) return;
+    stopAnalysis();
+    runReviewQueue();
+  }
+
+  // Phân tích lần lượt các thế còn thiếu (thế hiện tại trước để thanh thế trận cập nhật nhanh)
+  function runReviewQueue() {
+    const t = reviewTarget;
+    if (!t || !isEnabled || !reviewMode) return;
+    const needed = [t.fen];
+    if (t.transition) needed.push(t.transition.beforeFen);
+    const missing = needed.find((f) => !cached(f));
+    if (!missing) { finishReview(); return; }
+
+    currentAnalysis = { id: ++analysisSeq, fen: missing, depth: reviewDepth, review: true, lines: {} };
+    if (!engineReady) updatePanel({ status: 'Loading engine...' });
+    send({ type: 'SF_ANALYZE', id: currentAnalysis.id, fen: missing, depth: reviewDepth, multipv: 3 });
+  }
+
+  function handleReviewOutput(a, line) {
+    const t = reviewTarget;
+    const info = BD.parseInfo(line);
+    if (info) {
+      engineReady = true;
+      if (!info.bound) a.lines[info.multipv] = info;
+      if (info.multipv === 1) {
+        if (t && a.fen === t.fen) updateEval(info.score, t.turn);
+        updatePanel({ status: `Review depth ${info.depth}/${a.depth}...` });
+      }
+      return;
+    }
+    if (!line.startsWith('bestmove')) return;
+    currentAnalysis = null;
+    const lines = Object.values(a.lines).sort((x, y) => x.multipv - y.multipv);
+    lruSet(reviewCache, a.fen, { lines, depth: a.depth });
+    runReviewQueue();
+  }
+
+  function finishReview() {
+    const t = reviewTarget;
+    const after = cached(t.fen);
+    const afterScore = MR.positionScore(t.fen, after.lines);
+    updateEval(afterScore, t.turn);
+
+    let result = null;
+    if (t.transition) {
+      const before = cached(t.transition.beforeFen);
+      try {
+        result = MR.classifyMove(
+          { fen: t.transition.beforeFen, lines: before.lines },
+          { fen: t.fen, lines: after.lines },
+          t.transition.uci);
+      } catch (err) {
+        console.error('Move review failed:', err);
+      }
+    }
+
+    clearArrows();
+    if (result) {
+      const svg = createArrowLayer();
+      if (svg) drawBadge(svg, result.uci.slice(2, 4), result.symbol, result.color);
+      renderReviewCard({ state: 'done', result, afterScore, turn: t.turn });
+    } else {
+      renderReviewCard({ state: 'nomove' });
+    }
+    updatePanel({ status: `Reviewed (d${reviewDepth})` });
+  }
+
+  // Điểm theo góc nhìn quân trắng: "+1.2", "-0.4", "#3", "#-2", "1-0"
+  function formatWhiteScore(score, turn) {
+    if (score && score.type === 'mate' && score.value === 0) return turn === 'w' ? '0-1' : '1-0';
+    return formatScore(MR.whiteScore(score, turn));
+  }
+
+  function updateEval(score, turn) {
+    updatePanel({ eval: formatWhiteScore(score, turn) });
+    renderEvalBar(score, turn);
+  }
+
+  function renderReviewCard({ state, result, afterScore, turn }) {
+    const box = document.getElementById('ch-review-result');
+    if (!box) return;
+    if (state !== 'done') {
+      box.className = 'ch-review-result ch-b-muted';
+      box.textContent = state === 'analyzing' ? 'Reviewing last move...'
+        : state === 'nomove' ? 'Position evaluated. Play a move to review it.'
+          : 'Waiting for a move...';
+      return;
+    }
+    const mover = result.mover === 'w' ? 'White' : 'Black';
+    box.className = 'ch-review-result ch-r-done';
+    box.style.setProperty('--ch-r-color', result.color);
+    box.innerHTML = `
+      <div class="ch-r-head">
+        <span class="ch-r-tag">${escapeHtml(result.symbol)}</span>
+        <span class="ch-r-move">${escapeHtml(result.san)}</span>
+        <span class="ch-r-label">${escapeHtml(result.label)}</span>
+      </div>
+      <div class="ch-r-detail">${mover} · ${escapeHtml(formatWhiteScore(result.bestScore, result.mover))} → ${escapeHtml(formatWhiteScore(afterScore, turn))}</div>
+      ${result.bestSan ? `<div class="ch-r-best">Best was <b>${escapeHtml(result.bestSan)}</b></div>` : ''}`;
+  }
+
+  // ============ EVAL BAR ============
+
+  let evalBar = null;
+
+  function ensureEvalBar() {
+    if (evalBar && evalBar.isConnected) return evalBar;
+    evalBar = document.createElement('div');
+    evalBar.id = 'ch-eval-bar';
+    evalBar.innerHTML = '<div class="ch-eb-fill"></div><span class="ch-eb-text">0.0</span>';
+    evalBar.hidden = true;
+    document.body.appendChild(evalBar);
+    return evalBar;
+  }
+
+  function renderEvalBar(score, turn) {
+    const bar = ensureEvalBar();
+    const white = MR.whiteWinPct(score, turn);
+    const ws = MR.whiteScore(score, turn);
+    let text;
+    if (score && score.type === 'mate' && score.value === 0) text = turn === 'w' ? '0-1' : '1-0';
+    else if (ws.type === 'mate') text = 'M' + Math.abs(ws.value);
+    else text = Math.abs(ws.value / 100).toFixed(1);
+    const whiteAhead = white >= 50;
+
+    bar.querySelector('.ch-eb-fill').style.height = white.toFixed(1) + '%';
+    const label = bar.querySelector('.ch-eb-text');
+    label.textContent = text;
+    label.classList.toggle('ch-eb-on-white', whiteAhead);
+    // Nhãn nằm ở đầu thanh phía bên đang hơn (giống chess.com)
+    label.classList.toggle('ch-eb-bottom', whiteAhead === (playerColor !== 'black'));
+    positionEvalBar();
+  }
+
+  // Thanh thế trận đặt sát cạnh trái bàn cờ (position: fixed, bám theo vị trí bàn cờ)
+  function positionEvalBar() {
+    if (!evalBar) return;
+    const board = findBoard();
+    const r = board && isEnabled && reviewMode ? board.getBoundingClientRect() : null;
+    if (!r || r.height < 10) { evalBar.hidden = true; return; }
+    const width = Math.max(14, Math.min(26, Math.round(r.width / 32)));
+    evalBar.hidden = false;
+    evalBar.classList.toggle('ch-eb-flipped', playerColor === 'black');
+    evalBar.style.top = r.top + 'px';
+    evalBar.style.height = r.height + 'px';
+    evalBar.style.width = width + 'px';
+    evalBar.style.left = Math.max(0, r.left - width - 6) + 'px';
   }
 
   // ============ ARROW DRAWING ============
@@ -632,14 +904,14 @@
     }
   }
 
-  // Huy hiệu "!!" ở góc trên phải ô đích
-  function drawBadge(svg, sq, text, kind) {
+  // Huy hiệu ("!!", "??", ...) ở góc trên phải ô đích
+  function drawBadge(svg, sq, text, color) {
     const c = squareToCoords(sq);
     const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
     g.innerHTML = `
-      <circle cx="${c.x + 32}" cy="${c.y - 32}" r="22" fill="${kind === 'brilliant' ? '#1baca6' : '#5c8bb0'}" stroke="#fff" stroke-width="4"/>
+      <circle cx="${c.x + 32}" cy="${c.y - 32}" r="22" fill="${color}" stroke="#fff" stroke-width="4"/>
       <text x="${c.x + 32}" y="${c.y - 23}" text-anchor="middle" font-size="26" font-weight="800"
-            font-family="Arial, sans-serif" fill="#fff">${text}</text>`;
+            font-family="Arial, sans-serif" fill="#fff">${escapeHtml(text)}</text>`;
     svg.appendChild(g);
   }
 
@@ -675,12 +947,14 @@
         currentFen = '';
         clearArrows();
       }
+      positionEvalBar();
       if (isEnabled) analyzePosition();
     }, 300);
   }
 
   // Gắn lại observer khi chess.com thay bàn cờ / đồng hồ (điều hướng SPA, ván mới)
   function attachObservers() {
+    positionEvalBar();
     const board = findBoard();
     const clocks = [...document.querySelectorAll('.clock-bottom, .clock-top')];
     const sameClocks = clocks.length === observedClocks.length && clocks.every((c, i) => c === observedClocks[i]);
@@ -724,15 +998,22 @@
 
   function init() {
     try {
-      chrome.storage.local.get(['enabled', 'brilliantMode', 'brilliantDepth'], (result) => {
+      chrome.storage.local.get(['enabled', 'brilliantMode', 'brilliantDepth', 'reviewMode', 'reviewDepth'], (result) => {
         if (result.enabled !== undefined) isEnabled = result.enabled;
         if (result.brilliantMode !== undefined) brilliantMode = !!result.brilliantMode;
         if (result.brilliantDepth) brilliantDepth = result.brilliantDepth;
+        if (result.reviewMode !== undefined) reviewMode = !!result.reviewMode;
+        if (result.reviewDepth) reviewDepth = result.reviewDepth;
 
         createPanel();
         document.getElementById('ch-enabled').checked = isEnabled;
         document.getElementById('ch-brilliant').checked = brilliantMode;
+        document.getElementById('ch-review').checked = reviewMode;
         renderBrilliantSection(null);
+        applyModeLayout();
+        if (reviewMode) renderReviewCard({ state: 'waiting' });
+        window.addEventListener('resize', positionEvalBar);
+        window.addEventListener('scroll', positionEvalBar, { capture: true, passive: true });
         initStockfish();
         attachObservers();
         setInterval(attachObservers, 1000);
@@ -743,6 +1024,9 @@
         if (area !== 'local') return;
         if (changes.brilliantMode && changes.brilliantMode.newValue !== brilliantMode) {
           setBrilliantMode(!!changes.brilliantMode.newValue);
+        }
+        if (changes.reviewMode && !!changes.reviewMode.newValue !== reviewMode) {
+          setReviewMode(!!changes.reviewMode.newValue);
         }
       });
     } catch (err) {

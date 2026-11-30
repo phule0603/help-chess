@@ -53,6 +53,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     chrome.storage.local.set({ brilliantMode: brilliantCheckbox.checked });
   });
 
+  // Review mode: tương tự, content script đồng bộ qua storage.onChanged
+  const reviewCheckbox = document.getElementById('review');
+  const { reviewMode } = await chrome.storage.local.get(['reviewMode']);
+  reviewCheckbox.checked = !!reviewMode;
+  reviewCheckbox.addEventListener('change', () => {
+    chrome.storage.local.set({ reviewMode: reviewCheckbox.checked });
+  });
+
   autoAnalyzeCheckbox.addEventListener('change', async () => {
     const autoAnalyze = autoAnalyzeCheckbox.checked;
     await chrome.storage.local.set({ autoAnalyze });

@@ -303,3 +303,122 @@
   font-size: 11px;
   word-break: break-word;
 }
+
+/* ============ Move review mode ============ */
+.ch-toggle-review input:checked + .ch-slider { background-color: #81b64c; }
+
+.ch-review-body { margin-top: 10px; }
+.ch-review-body[hidden],
+#ch-best-section[hidden],
+#ch-top-section[hidden],
+#ch-brilliant-section[hidden] { display: none; }
+
+#ch-rdepth {
+  width: 100%;
+  accent-color: #81b64c;
+  margin: 4px 0 0;
+}
+
+.ch-review-result {
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  margin-bottom: 10px;
+}
+
+.ch-r-done {
+  --ch-r-color: #81b64c;
+  background: color-mix(in srgb, var(--ch-r-color) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ch-r-color) 60%, transparent);
+}
+
+.ch-r-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ch-r-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 13px;
+  font-weight: 800;
+  font-size: 13px;
+  color: #fff;
+  background: var(--ch-r-color);
+}
+
+.ch-r-move {
+  font-size: 20px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.ch-r-label {
+  margin-left: auto;
+  font-weight: 700;
+  color: var(--ch-r-color);
+  text-align: right;
+}
+
+.ch-r-detail {
+  margin-top: 6px;
+  color: #ddd;
+}
+
+.ch-r-best {
+  margin-top: 4px;
+  color: #aaa;
+}
+
+.ch-r-best b { color: #81b64c; }
+
+/* Eval bar (thanh thế trận) cạnh bàn cờ */
+#ch-eval-bar {
+  position: fixed;
+  z-index: 9999;
+  background: #403d39;
+  border-radius: 3px;
+  overflow: hidden;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+#ch-eval-bar[hidden] { display: none; }
+
+.ch-eb-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 50%;
+  background: #f0f0f0;
+  transition: height 0.4s ease;
+}
+
+#ch-eval-bar.ch-eb-flipped .ch-eb-fill {
+  bottom: auto;
+  top: 0;
+}
+
+.ch-eb-text {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 4px;
+  text-align: center;
+  font: 700 10px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: #f0f0f0;
+}
+
+.ch-eb-text.ch-eb-bottom {
+  top: auto;
+  bottom: 4px;
+}
+
+.ch-eb-text.ch-eb-on-white { color: #403d39; }

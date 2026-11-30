@@ -47,6 +47,9 @@ Hoặc dùng online tool convert từ `icons/icon.svg`
 - **Enable Analysis**: Bật/tắt phân tích
 - **Depth**: Độ sâu phân tích (10-25), cao hơn = chính xác hơn nhưng chậm hơn
 - **Auto-Analyze**: Tự động phân tích sau mỗi nước đi
+- **Move Review**: Tắt gợi ý nước đi; thay vào đó đánh giá nước vừa đi (của cả hai bên) theo thang
+  Brilliant `!!` / Great `!` / Best `★` / Excellent / Good / Inaccuracy `?!` / Mistake `?` / Miss / Blunder `??`,
+  hiện huy hiệu trên ô đích, và thanh thế trận (eval bar) bên trái bàn cờ. Độ sâu đánh giá chỉnh trong panel (mặc định 14).
 
 ## Cảnh báo
 
