@@ -72,6 +72,26 @@
     return best === -Infinity ? 0 : best;
   }
 
+  // Phản đòn: nếu đối phương ăn quân ở `m.square`, bên vừa đi (`side`) lấy lại được tối đa bao nhiêu
+  // ở chỗ khác (vd. nước đi vừa tấn công hậu). Đối phương chọn cách ăn để phản đòn nhỏ nhất.
+  // Không tính quân trên chính ô bị ăn - phần ăn lại đó SEE đã tính rồi.
+  function counterAfterCapture(m, side) {
+    const opp = C.opposite(side);
+    let worst = Infinity;
+    for (const u of C.legalMoves(m.next)) {
+      if (C.parseUci(u).to !== m.square) continue;
+      const board = C.makeMove(m.next, u).board;
+      let best = 0;
+      for (let sq = 0; sq < 64; sq++) {
+        const p = board[sq];
+        if (!p || sq === m.square || C.colorOf(p) !== opp || C.typeOf(p) === 'k') continue;
+        best = Math.max(best, C.see(board, sq, side));
+      }
+      worst = Math.min(worst, best);
+    }
+    return worst === Infinity ? 0 : worst;
+  }
+
   // Phân tích một nước đi có phải hy sinh không
   function sacrificeInfo(pos, uci, options, baseline) {
     const o = Object.assign({}, DEFAULTS, options || {});
@@ -88,18 +108,27 @@
       else fresh = m.threat > C.see(pos.board, m.square, C.opposite(pos.turn));
     }
 
-    // Hy sinh = dâng một quân (>= mã/tượng), lỗ >= sacMinLoss sau trao đổi, và lỗ nhiều hơn
+    // Quân bị để lộ (không phải quân vừa đi) mà đối phương ăn thì bị lấy lại nhiều hơn ở chỗ khác
+    // (vd. 23...e4: mở đường cho Bxh8 nhưng tốt đang bắt hậu) -> phản công, không phải hy sinh.
+    // Quân vừa đi tự lao vào chỗ bị ăn thì vẫn là hy sinh dù có đòn phối hợp phía sau
+    // (vd. 19.Nxd6: mở cột cho xe c1 bắt hậu) - chess.com vẫn chấm brilliant.
+    const movedPiece = m.square === m.next.lastMove.to;
+    const counter = fresh && !movedPiece && pieceValue >= o.sacMinPiece ? counterAfterCapture(m, pos.turn) : 0;
+    const net = m.gain - Math.max(0, m.threat - counter);
+
+    // Hy sinh = dâng một quân (>= mã/tượng), lỗ >= sacMinLoss sau trao đổi (kể cả phản đòn), và lỗ nhiều hơn
     // so với nước "an toàn" nhất có thể (desperado với quân đằng nào cũng mất thì không tính)
     const isSacrifice = fresh &&
       pieceValue >= o.sacMinPiece &&
-      m.net <= -o.sacMinLoss &&
-      m.net <= baseline - o.sacMinLoss;
+      net <= -o.sacMinLoss &&
+      net <= baseline - o.sacMinLoss;
 
     return {
       isSacrifice,
       gain: m.gain,
       threat: m.threat,
-      net: m.net,
+      counter,
+      net,
       baseline,
       square: m.square,
       piece: m.piece,

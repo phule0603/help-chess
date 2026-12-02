@@ -53,6 +53,33 @@
     return null;
   }
 
+  // Như findMove nhưng cho phép tới 2 nước (vd. mình đi rồi máy đáp ngay, cả hai lọt vào cùng 1 lần đọc DOM).
+  // -> [{ uci, before, after }, ...] theo thứ tự đi | null
+  function findMoves(prevFen, board) {
+    const one = findMove(prevFen, board);
+    if (one) return [one];
+    let prev;
+    try { prev = C.parseFen(prevFen); } catch (e) { return null; }
+    const target = C.placementOf(board);
+    if (C.placementOf(prev.board) === target) return null;
+
+    for (const turn of [prev.turn, C.opposite(prev.turn)]) {
+      const pos = Object.assign({}, prev, { turn });
+      if (turn !== prev.turn) pos.ep = null;
+      if (C.inCheck(pos.board, C.opposite(turn))) continue;
+      for (const u1 of C.legalMoves(pos)) {
+        const mid = C.makeMove(pos, u1);
+        for (const u2 of C.legalMoves(mid)) {
+          const after = C.makeMove(mid, u2);
+          if (C.placementOf(after.board) === target) {
+            return [{ uci: u1, before: pos, after: mid }, { uci: u2, before: mid, after }];
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   // Điểm của thế cờ theo góc nhìn bên đang đi. lines rỗng = hết nước (chiếu hết / hòa pat).
   function positionScore(fen, lines) {
     if (lines && lines.length) return lines[0].score;
@@ -142,7 +169,7 @@
     });
   }
 
-  const api = { TYPES, THRESHOLDS, posKey, findMove, positionScore, whiteScore, whiteWinPct, classifyMove };
+  const api = { TYPES, THRESHOLDS, posKey, findMove, findMoves, positionScore, whiteScore, whiteWinPct, classifyMove };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.MoveReview = api;

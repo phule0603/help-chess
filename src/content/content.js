@@ -717,11 +717,15 @@
 
     let fen = read.fen;
     let transition = null;
-    const found = reviewLast ? MR.findMove(reviewLast.fen, pos.board) : null;
+    // Có thể 2 nước lọt vào cùng 1 lần đọc (máy đáp ngay sau nước của mình)
+    const found = reviewLast ? MR.findMoves(reviewLast.fen, pos.board) : null;
     if (found) {
-      fen = C.toFen(found.after);
-      transition = { beforeFen: C.toFen(found.before), afterFen: fen, uci: found.uci };
-      lruSet(reviewTransitions, placement, transition);
+      for (const step of found) {
+        const afterFen = C.toFen(step.after);
+        transition = { beforeFen: C.toFen(step.before), afterFen, uci: step.uci, mover: step.before.turn };
+        lruSet(reviewTransitions, C.placementOf(step.after.board), transition);
+      }
+      fen = transition.afterFen;
     } else if (reviewTransitions.has(placement)) {
       // Quay lại thế cờ đã biết (vd. lùi/tiến nước trên trang phân tích)
       transition = reviewTransitions.get(placement);
@@ -731,29 +735,42 @@
     // Lượt đi suy ra từ nước vừa đi đáng tin hơn đọc DOM
     turnCache = { placement, turn };
 
+    // Nước vừa đi là của đối phương -> vẫn review (và giữ badge) nước gần nhất của mình ngay trước đó,
+    // nếu không nước của mình sẽ bị bỏ dở khi máy đáp trả trước lúc engine phân tích xong
+    let own = null;
+    const myColor = playerColor === 'black' ? 'b' : 'w';
+    if (transition && transition.mover !== myColor) {
+      const prev = reviewTransitions.get(C.placementOf(C.parseFen(transition.beforeFen).board));
+      if (prev && prev.mover === myColor && prev.afterFen === transition.beforeFen) own = prev;
+    }
+
     reviewLast = { fen, placement };
     currentFen = 'review:' + placement;
-    reviewTarget = { fen, turn, transition };
+    reviewTarget = { fen, turn, transition, own };
 
-    clearArrows();
-    renderReviewCard({ state: transition ? 'analyzing' : 'nomove' });
+    renderReview(reviewTarget);
 
     // Search đang chạy vẫn cần cho thế mới (thường là thế trước nước vừa đi) -> để nó chạy tiếp
     const a = currentAnalysis;
-    const needed = [fen, transition && transition.beforeFen];
-    if (a && a.review && a.depth >= reviewDepth && needed.includes(a.fen)) return;
+    if (a && a.review && a.depth >= reviewDepth && reviewNeeded(reviewTarget).includes(a.fen)) return;
     stopAnalysis();
     runReviewQueue();
   }
 
-  // Phân tích lần lượt các thế còn thiếu (thế hiện tại trước để thanh thế trận cập nhật nhanh)
+  // Các thế cần phân tích: thế hiện tại trước (thanh thế trận cập nhật nhanh), rồi nước cuối, rồi nước của mình
+  function reviewNeeded(t) {
+    const needed = [t.fen];
+    if (t.transition) needed.push(t.transition.beforeFen);
+    if (t.own) needed.push(t.own.beforeFen);
+    return needed;
+  }
+
   function runReviewQueue() {
     const t = reviewTarget;
     if (!t || !isEnabled || !reviewMode) return;
-    const needed = [t.fen];
-    if (t.transition) needed.push(t.transition.beforeFen);
-    const missing = needed.find((f) => !cached(f));
-    if (!missing) { finishReview(); return; }
+    renderReview(t);
+    const missing = reviewNeeded(t).find((f) => !cached(f));
+    if (!missing) { updatePanel({ status: `Reviewed (d${reviewDepth})` }); return; }
 
     currentAnalysis = { id: ++analysisSeq, fen: missing, depth: reviewDepth, review: true, lines: {} };
     if (!engineReady) updatePanel({ status: 'Loading engine...' });
@@ -779,34 +796,42 @@
     runReviewQueue();
   }
 
-  function finishReview() {
-    const t = reviewTarget;
-    const after = cached(t.fen);
-    const afterScore = MR.positionScore(t.fen, after.lines);
-    updateEval(afterScore, t.turn);
-
-    let result = null;
-    if (t.transition) {
-      const before = cached(t.transition.beforeFen);
-      try {
-        result = MR.classifyMove(
-          { fen: t.transition.beforeFen, lines: before.lines },
-          { fen: t.fen, lines: after.lines },
-          t.transition.uci);
-      } catch (err) {
-        console.error('Move review failed:', err);
-      }
+  // Đánh giá 1 nước nếu cả thế trước và sau đã có trong cache
+  function classifyTransition(tr) {
+    if (!tr) return null;
+    const before = cached(tr.beforeFen);
+    const after = cached(tr.afterFen);
+    if (!before || !after) return null;
+    try {
+      return MR.classifyMove(
+        { fen: tr.beforeFen, lines: before.lines },
+        { fen: tr.afterFen, lines: after.lines },
+        tr.uci);
+    } catch (err) {
+      console.error('Move review failed:', err);
+      return null;
     }
+  }
+
+  // Vẽ những gì đã có: thanh thế trận, badge nước cuối, badge nước gần nhất của mình
+  function renderReview(t) {
+    const after = cached(t.fen);
+    const afterScore = after ? MR.positionScore(t.fen, after.lines) : null;
+    if (after) updateEval(afterScore, t.turn);
+
+    const result = classifyTransition(t.transition);
+    const own = classifyTransition(t.own);
 
     clearArrows();
-    if (result) {
+    const badges = [result, own && (!result || own.uci.slice(2, 4) !== result.uci.slice(2, 4)) ? own : null]
+      .filter(Boolean);
+    if (badges.length) {
       const svg = createArrowLayer();
-      if (svg) drawBadge(svg, result.uci.slice(2, 4), result.symbol, result.color);
-      renderReviewCard({ state: 'done', result, afterScore, turn: t.turn });
-    } else {
-      renderReviewCard({ state: 'nomove' });
+      if (svg) badges.forEach((r) => drawBadge(svg, r.uci.slice(2, 4), r.symbol, r.color));
     }
-    updatePanel({ status: `Reviewed (d${reviewDepth})` });
+
+    if (result) renderReviewCard({ state: 'done', result, afterScore, turn: t.turn, own });
+    else renderReviewCard({ state: t.transition ? 'analyzing' : after ? 'nomove' : 'waiting' });
   }
 
   // Điểm theo góc nhìn quân trắng: "+1.2", "-0.4", "#3", "#-2", "1-0"
@@ -820,7 +845,7 @@
     renderEvalBar(score, turn);
   }
 
-  function renderReviewCard({ state, result, afterScore, turn }) {
+  function renderReviewCard({ state, result, afterScore, turn, own }) {
     const box = document.getElementById('ch-review-result');
     if (!box) return;
     if (state !== 'done') {
@@ -840,7 +865,9 @@
         <span class="ch-r-label">${escapeHtml(result.label)}</span>
       </div>
       <div class="ch-r-detail">${mover} · ${escapeHtml(formatWhiteScore(result.bestScore, result.mover))} → ${escapeHtml(formatWhiteScore(afterScore, turn))}</div>
-      ${result.bestSan ? `<div class="ch-r-best">Best was <b>${escapeHtml(result.bestSan)}</b></div>` : ''}`;
+      ${result.bestSan ? `<div class="ch-r-best">Best was <b>${escapeHtml(result.bestSan)}</b></div>` : ''}
+      ${own ? `<div class="ch-r-best">Your move: <b style="color:${own.color}">${escapeHtml(own.symbol)} ${escapeHtml(own.san)}</b>
+        ${escapeHtml(own.label)}${own.bestSan ? ` · best ${escapeHtml(own.bestSan)}` : ''}</div>` : ''}`;
   }
 
   // ============ GAME RECORD ============
