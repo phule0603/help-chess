@@ -50,6 +50,17 @@ Hoặc dùng online tool convert từ `icons/icon.svg`
 - **Move Review**: Tắt gợi ý nước đi; thay vào đó đánh giá nước vừa đi (của cả hai bên) theo thang
   Brilliant `!!` / Great `!` / Best `★` / Excellent / Good / Inaccuracy `?!` / Mistake `?` / Miss / Blunder `??`,
   hiện huy hiệu trên ô đích, và thanh thế trận (eval bar) bên trái bàn cờ. Độ sâu đánh giá chỉnh trong panel (mặc định 14).
+- **Game report** (mục cuối của panel):
+  - Tự động ghi lại diễn biến ván (mọi chế độ, kể cả khi tắt phân tích) bằng cách so sánh các thế cờ trên bàn;
+    bắt kịp cả khi 2 nước được đi liên tiếp quá nhanh. Ván được lưu (30 ván gần nhất) và tự nối lại khi tải lại trang.
+  - **Analyze game**: Stockfish phân tích lần lượt mọi thế cờ (độ sâu "Report depth", mặc định 14). Trong lúc này gợi ý /
+    review nước đi tạm dừng. Nếu move list của chess.com có đầy đủ nước hơn, ván ghi được bổ sung từ đó.
+  - **Report**: cửa sổ xem lại ván gồm
+    - Độ chính xác (Accuracy) mỗi bên theo công thức lichess, ACPL;
+    - Thống kê số nước theo loại (Brilliant, Great, Best, Excellent, Good, Forced, Inaccuracy, Mistake, Miss, Blunder);
+    - Elo ước tính mỗi bên và mức Elo của ván (ước lượng thô từ accuracy + ACPL, chỉ để tham khảo);
+    - Preview ván đấu: bàn cờ từng nước (← → Home End), huy hiệu phân loại, mũi tên nước tốt nhất, thanh thế trận,
+      đồ thị thế trận (click để nhảy tới nước), danh sách nước, xem các ván đã lưu, copy PGN.
 
 ## Cảnh báo
 

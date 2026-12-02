@@ -7,10 +7,10 @@
 //      (Hy sinh tốt / gambit không tính.)
 //   2. Nước đi là tốt nhất hoặc gần tốt nhất (sụt win% <= nearBestWinPct).
 //   3. Sau nước đi thế cờ không tệ (eval >= minEvalCp).
-//   4. Không phải đang thắng áp đảo sẵn bằng một nước "bình thường" (trừ khi hy sinh dẫn tới chiếu hết).
+//   4. Không phải đã thắng tuyệt đối sẵn bằng một nước "bình thường" (trừ khi hy sinh dẫn tới chiếu hết).
 //   5. Không đang bị chiếu, và có nhiều hơn một nước hợp lệ.
 // Great: nước duy nhất giữ được kết quả - bỏ xa nước thứ hai (>= greatGapWinPct win%), các nước khác
-//   không còn ưu thế rõ, không phải ăn lại quân đơn giản hay chiếu hết 1 nước.
+//   không còn ưu thế quyết định, không phải ăn quân treo / ăn lại quân hay chiếu hết 1 nước.
 
 (function (root) {
   'use strict';
@@ -22,10 +22,11 @@
     sacMinPiece: 3,        // quân bị dâng phải >= mã/tượng (không tính gambit tốt)
     nearBestWinPct: 3,     // cho phép kém nước tốt nhất tối đa 3% win
     minEvalCp: -50,        // sau nước đi không được thua quá 0.5
-    alreadyWinningCp: 500, // nếu có nước thường >= +5 thì hy sinh không còn "brilliant"
-    greatGapWinPct: 20,    // great: nước tốt nhất hơn nước thứ hai >= 20% win
+    alreadyWinningWinPct: 97, // có nước thường đã thắng tuyệt đối (>= 97% win ~ +10) thì hy sinh không còn "brilliant"
+    greatGapWinPct: 10,    // great: nước tốt nhất hơn nước thứ hai >= 10% win
     greatMinEvalCp: -100,  // great: sau nước đi không thua quá 1.0
-    greatMaxSecondWin: 70  // great: nước thứ hai không còn ưu thế rõ (< 70% win ~ +2.3)
+    greatMaxSecondWin: 80, // great: nước thứ hai không còn ưu thế quyết định (< 80% win ~ +3.8)
+    simpleCaptureMin: 3    // great: ăn quân >= mã/tượng mà không thiệt = ăn quân treo / ăn lại, không tính
   };
 
   const MATE_CP = 100000;
@@ -162,12 +163,11 @@
         if (!a.sac.isSacrifice) continue;
         if (best.win - a.win > o.nearBestWinPct) continue;
         if (a.cp < o.minEvalCp) continue;
-        // Có nước thường tốt ngang/hơn thì hy sinh là không cần thiết (trừ khi chính nó là nước số 1)
-        if (bestQuiet && a !== best && a.cp <= bestQuiet.cp) continue;
-        // Đã thắng áp đảo bằng nước thường -> không brilliant, trừ khi hy sinh chiếu hết nhanh hơn
+        // Đã thắng tuyệt đối bằng nước thường -> không brilliant, trừ khi hy sinh chiếu hết nhanh hơn.
+        // (Hy sinh ngang ngửa nước thường tốt nhất vẫn tính, như chess.com - chỉ cần gần tốt nhất.)
         const fasterMate = isMate(a.score) &&
           (!isMate(bestQuiet && bestQuiet.score) || a.score.value < bestQuiet.score.value);
-        if (bestQuiet && bestQuiet.cp >= o.alreadyWinningCp && !fasterMate) continue;
+        if (bestQuiet && bestQuiet !== a && bestQuiet.win >= o.alreadyWinningWinPct && !fasterMate) continue;
         result.brilliant = describe(a, 'brilliant');
         break;
       }
@@ -175,7 +175,8 @@
 
     if (!result.brilliant && !checked && analyzed.length >= 2) {
       const second = analyzed[1];
-      const simpleCapture = best.sac.gain > 0 && best.sac.net >= 0;
+      // Ăn quân treo / ăn lại quân (>= mã/tượng) là hiển nhiên; ăn tốt kèm chiếu/bắt đôi vẫn có thể là great
+      const simpleCapture = best.sac.gain >= o.simpleCaptureMin && best.sac.net >= 0;
       const mateInOne = best.score.type === 'mate' && best.score.value === 1;
       if (best.win - second.win >= o.greatGapWinPct && best.cp >= o.greatMinEvalCp &&
           second.win < o.greatMaxSecondWin && !simpleCapture && !mateInOne) {

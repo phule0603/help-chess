@@ -2,6 +2,7 @@
 // Đọc bàn cờ từ chess.com và hiển thị gợi ý nước đi.
 // Brilliant mode: tìm nước "!!" (hy sinh quân đúng) - chỉ hoạt động khi chơi với máy / phân tích.
 // Review mode: không gợi ý nước đi, chỉ đánh giá nước vừa đi (Best / Mistake / Blunder...) + thanh thế trận.
+// Game report: ghi lại diễn biến ván, phân tích cả ván (độ chính xác, thống kê nước, Elo ước tính) + preview.
 
 (function () {
   'use strict';
@@ -9,6 +10,8 @@
   const C = window.ChessCore;
   const BD = window.BrilliantDetector;
   const MR = window.MoveReview;
+  const GR = window.GameReport;
+  const RUI = window.ReportUI;
 
   // ============ STATE ============
 
@@ -32,6 +35,20 @@
   const reviewTransitions = new Map(); // placement -> { beforeFen, afterFen, uci } (nước dẫn tới thế cờ)
   let reviewLast = null;               // { fen, placement } thế cờ vừa xử lý
   let reviewTarget = null;             // { fen, turn, transition } thế cờ đang hiển thị
+
+  // Game record / report state
+  const GAMES_MAX = 30;
+  const RESUME_WINDOW_MS = 12 * 60 * 60 * 1000;
+  let gameDepth = 14;
+  let gamesHistory = [];               // ván đã lưu (mới nhất trước), đồng bộ với storage 'chGames'
+  let gameJob = null;                  // { id, game, moves, fens, evals, index, depth, open }
+  let gameJobSeq = 0;
+  let reportGameId = null;             // ván đang mở trong cửa sổ report
+  let reportCache = { key: null, report: null };
+  let resumeTried = false;
+  const pendingSaves = new Map();
+  let saveTimer = null;
+  const recorder = new GR.Recorder({ onChange: onRecordChange });
 
   function getRandomDepth() {
     return Math.floor(Math.random() * 6) + 10; // 10-15
@@ -83,6 +100,14 @@
         break;
       case 'SF_ERROR':
         console.error('Chess Helper engine error:', message.error);
+        if (gameJob) {
+          // Giữ phần đã phân tích, không gửi thêm lệnh cho engine đang lỗi
+          const j = gameJob;
+          gameJob = null;
+          applyJobResult(j);
+          updateGameSection();
+          if (reportGameId && RUI.isOpen()) renderReport();
+        }
         currentAnalysis = null;
         currentFen = '';
         updatePanel({ status: 'Engine error: ' + message.error });
@@ -102,6 +127,7 @@
     const a = currentAnalysis;
     if (!a) return;
     if (a.review) { handleReviewOutput(a, line); return; }
+    if (a.game) { handleGameOutput(a, line); return; }
 
     const info = BD.parseInfo(line);
     if (info) {
@@ -176,6 +202,7 @@
   }
 
   function stopAnalysis() {
+    if (gameJob) return; // engine đang phân tích cả ván - không để thao tác khác cắt ngang
     if (currentAnalysis) send({ type: 'SF_STOP' });
     currentAnalysis = null;
   }
@@ -383,6 +410,17 @@
           <div class="ch-label">Depth: <span id="ch-depth-value">${analysisDepth}</span></div>
           <input type="range" id="ch-depth" min="10" max="20" value="${analysisDepth}">
         </div>
+        <div class="ch-section ch-game-section">
+          <div class="ch-label">Game report</div>
+          <div class="ch-game-info" id="ch-game-info">Waiting for moves...</div>
+          <div class="ch-game-progress" id="ch-game-progress" hidden><div class="ch-gp-fill"></div></div>
+          <div class="ch-game-actions">
+            <button type="button" class="ch-btn ch-btn-primary" id="ch-game-analyze">Analyze game</button>
+            <button type="button" class="ch-btn" id="ch-game-open">Report</button>
+          </div>
+          <div class="ch-label">Report depth: <span id="ch-gdepth-value">${gameDepth}</span></div>
+          <input type="range" id="ch-gdepth" min="8" max="22" value="${gameDepth}">
+        </div>
         <div class="ch-status" id="ch-status">Loading engine...</div>
       </div>
     `;
@@ -429,8 +467,23 @@
       if (isEnabled && reviewMode) { currentFen = ''; analyzePosition(); }
     });
 
+    document.getElementById('ch-game-analyze').addEventListener('click', () => {
+      if (gameJob) cancelGameJob();
+      else if (recorder.game) startGameAnalysis(recorder.game.id, true);
+    });
+    document.getElementById('ch-game-open').addEventListener('click', () => openReport());
+    document.getElementById('ch-gdepth').addEventListener('input', (e) => {
+      gameDepth = parseInt(e.target.value, 10);
+      document.getElementById('ch-gdepth-value').textContent = gameDepth;
+    });
+    document.getElementById('ch-gdepth').addEventListener('change', () => {
+      store({ gameDepth });
+      if (reportGameId) renderReport();
+    });
+
     renderBrilliantSection(null);
     applyModeLayout();
+    updateGameSection();
   }
 
   function store(obj) {
@@ -592,6 +645,9 @@
       updatePanel({ status: 'Waiting for board (' + read.error + ')' });
       return;
     }
+
+    // Đang phân tích cả ván: tạm dừng gợi ý / review nước đi (tiếp tục khi phân tích xong)
+    if (gameJob) return;
 
     if (reviewMode) { reviewPosition(read); return; }
 
@@ -787,6 +843,327 @@
       ${result.bestSan ? `<div class="ch-r-best">Best was <b>${escapeHtml(result.bestSan)}</b></div>` : ''}`;
   }
 
+  // ============ GAME RECORD ============
+  // Mỗi thế cờ đọc được đưa vào Recorder (suy ra nước đi). Ván được lưu vào storage 'chGames'
+  // để xem lại / phân tích sau, kể cả khi đã rời trang.
+
+  function recordPosition() {
+    const board = findBoard();
+    if (!board || board.querySelector('.piece.dragging')) return; // đang kéo quân: thế cờ chưa đổi
+    const read = getBoardFen();
+    if (!read || read.error) return;
+    if (!recorder.game && !resumeTried) {
+      resumeTried = true;
+      const recent = gamesHistory.filter((g) => Date.now() - (g.updatedAt || 0) < RESUME_WINDOW_MS).slice(0, 5);
+      if (recorder.tryResume(recent, read.fen)) { updateGameSection(); return; }
+    }
+    const res = recorder.observe(read.fen);
+    if (res === 'nav') updateGameSection();
+  }
+
+  function onRecordChange(game) {
+    if (!game.url) game.url = location.origin + location.pathname;
+    saveGame(game);
+    updateGameSection();
+    if (reportGameId === game.id && RUI.isOpen()) renderReport();
+  }
+
+  // Tên + rating người chơi (best-effort, DOM chess.com có thể thay đổi)
+  function readPlayers() {
+    const read = (sel) => {
+      const box = document.querySelector(sel);
+      if (!box) return null;
+      const nameEl = box.querySelector('.user-username-component, .cc-user-username-component, ' +
+        '[data-test-element="user-tagline-username"], .user-tagline-username');
+      const ratingEl = box.querySelector('.user-tagline-rating, .cc-user-rating-white, [data-cy="user-tagline-rating"]');
+      const name = nameEl && nameEl.textContent.trim();
+      const rating = ratingEl && (ratingEl.textContent.match(/\d{3,4}/) || [])[0];
+      return name ? { name, rating: rating || null } : null;
+    };
+    const top = read('#board-layout-player-top, .board-layout-top, .player-top');
+    const bottom = read('#board-layout-player-bottom, .board-layout-bottom, .player-bottom');
+    const bottomWhite = playerColor !== 'black';
+    return { w: bottomWhite ? bottom : top, b: bottomWhite ? top : bottom };
+  }
+
+  // Kết quả ván hiển thị trên trang (thắng do hết giờ / xin thua... không suy ra được từ bàn cờ)
+  function readResult() {
+    for (const el of document.querySelectorAll('.game-result, .game-over-header-component, .game-result-component')) {
+      const m = el.textContent.match(/1-0|0-1|½-½|1\/2-1\/2/);
+      if (m) return m[0] === '½-½' ? '1/2-1/2' : m[0];
+    }
+    return null;
+  }
+
+  // Danh sách nước trong move list của chess.com (dòng chính) -> mảng SAN. Best-effort.
+  function readMoveListSans() {
+    const nodes = document.querySelectorAll('wc-simple-move-list .node, .move-list .node, ' +
+      '.main-line-row .node, vertical-move-list .node');
+    const seen = new Set();
+    const sans = [];
+    nodes.forEach((node) => {
+      if (seen.has(node)) return;
+      seen.add(node);
+      if (node.closest('.subline, .variation, [class*="subline"]')) return;
+      const content = node.querySelector('.node-highlight-content') || node;
+      let s = '';
+      content.childNodes.forEach((ch) => {
+        if (ch.nodeType === 3) s += ch.textContent;
+        else if (ch.nodeType === 1) {
+          const fig = ch.getAttribute('data-figurine');
+          if (fig) s += fig;
+          else if (/^[a-hKQRBNO1-8x=+#-]+$/.test(ch.textContent.trim())) s += ch.textContent.trim();
+        }
+      });
+      s = s.trim();
+      if (s) sans.push(s);
+    });
+    return sans;
+  }
+
+  // Bổ sung ván đang ghi bằng move list của trang (vd. mở trang phân tích giữa chừng / bị lỡ nhiều nước).
+  // Chỉ dùng khi move list chứa đúng các nước đã ghi.
+  function syncFromMoveList(game) {
+    let dom;
+    try { dom = GR.fromSanList(GR.START_FEN, readMoveListSans()); } catch (e) { return game; }
+    if (!dom.length) return game;
+    const r = GR.replay(GR.START_FEN, dom);
+    const startPlacement = game.startFen.split(' ')[0];
+    const k = r.fens.findIndex((f) => f.split(' ')[0] === startPlacement);
+    if (k < 0) return game;
+    const tail = dom.slice(k, k + game.moves.length);
+    if (tail.length !== game.moves.length || tail.some((m, i) => m !== game.moves[i])) return game;
+    if (k === 0 && dom.length === game.moves.length) return game;
+    recorder.load(Object.assign({}, game, { startFen: GR.START_FEN, moves: dom, analysis: null }), dom.length);
+    saveGame(recorder.game, true);
+    return recorder.game;
+  }
+
+  function saveGame(game, immediate) {
+    if (!game || game.moves.length < 2) return;
+    if (recorder.game && game.id === recorder.game.id) {
+      const p = readPlayers();
+      game.players = { w: p.w || (game.players && game.players.w) || null, b: p.b || (game.players && game.players.b) || null };
+      if (!game.result || game.result === '*') game.result = readResult() || '*';
+    }
+    pendingSaves.set(game.id, game);
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSaves, immediate ? 0 : 1000);
+  }
+
+  function flushSaves() {
+    clearTimeout(saveTimer);
+    if (!pendingSaves.size) return;
+    for (const g of pendingSaves.values()) {
+      const copy = JSON.parse(JSON.stringify(g));
+      gamesHistory = [copy].concat(gamesHistory.filter((x) => x.id !== g.id));
+    }
+    pendingSaves.clear();
+    gamesHistory = gamesHistory.slice(0, GAMES_MAX);
+    store({ chGames: gamesHistory });
+  }
+
+  function getGame(id) {
+    if (recorder.game && recorder.game.id === id) return recorder.game;
+    return gamesHistory.find((g) => g.id === id) || null;
+  }
+
+  function listGames() {
+    const all = gamesHistory.slice();
+    const cur = recorder.game;
+    if (cur && cur.moves.length && !all.some((g) => g.id === cur.id)) all.unshift(cur);
+    return all.map((g) => {
+      const d = new Date(g.createdAt || g.updatedAt || Date.now());
+      const time = d.toLocaleDateString(undefined, { day: '2-digit', month: '2-digit' }) + ' ' +
+        d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      const p = g.players || {};
+      const names = `${(p.w && p.w.name) || 'White'} vs ${(p.b && p.b.name) || 'Black'}`;
+      const flags = (cur && g.id === cur.id ? ' · current' : '') + (g.analysis ? ' · ✓' : '');
+      return { id: g.id, label: `${time} · ${names} · ${Math.ceil(g.moves.length / 2)} moves${flags}` };
+    });
+  }
+
+  function reportFor(game) {
+    if (!game || !game.analysis || !game.analysis.evals) return null;
+    const key = `${game.id}:${game.moves.length}:${game.analysis.at}`;
+    if (reportCache.key !== key) {
+      let report = null;
+      try { report = GR.buildReport(game, game.analysis.evals); } catch (err) { console.error('Game report failed:', err); }
+      reportCache = { key, report };
+    }
+    return reportCache.report;
+  }
+
+  // ============ GAME ANALYSIS ============
+  // Phân tích lần lượt mọi thế cờ của ván (MultiPV 3) bằng engine chung; trong lúc đó gợi ý / review tạm dừng.
+
+  const compactLines = (lines) => (lines || []).map((l) => ({
+    multipv: l.multipv, move: l.move, score: l.score, depth: l.depth, pv: (l.pv || []).slice(0, 8)
+  }));
+
+  function startGameAnalysis(gameId, open) {
+    if (gameJob) return;
+    let game = getGame(gameId);
+    if (!game) return;
+    if (recorder.game && game.id === recorder.game.id) game = syncFromMoveList(game);
+    if (!game.moves.length) return;
+
+    const fens = GR.replay(game.startFen, game.moves).fens;
+    const prev = game.analysis && game.analysis.depth >= gameDepth ? game.analysis.evals || [] : [];
+    const evals = fens.map((fen, i) => {
+      if (prev[i]) return prev[i];
+      const c = reviewCache.get(fen);
+      return c && c.depth >= gameDepth ? compactLines(c.lines) : null;
+    });
+
+    stopAnalysis();
+    clearArrows();
+    gameJob = { id: ++gameJobSeq, game, moves: game.moves.slice(), fens, evals, index: 0, depth: gameDepth, open };
+    if (open) { reportGameId = game.id; }
+    stepGameJob();
+  }
+
+  function stepGameJob() {
+    const j = gameJob;
+    if (!j) return;
+    while (j.index < j.fens.length) {
+      if (j.evals[j.index]) { j.index++; continue; }
+      if (!C.legalMoves(C.parseFen(j.fens[j.index])).length) { j.evals[j.index] = []; j.index++; continue; }
+      break;
+    }
+    if (j.index >= j.fens.length) { finishGameJob(); return; }
+
+    renderGameProgress();
+    const fen = j.fens[j.index];
+    currentAnalysis = { id: ++analysisSeq, fen, depth: j.depth, game: true, jobId: j.id, lines: {} };
+    if (!engineReady) updatePanel({ status: 'Loading engine...' });
+    send({ type: 'SF_ANALYZE', id: currentAnalysis.id, fen, depth: j.depth, multipv: 3 });
+  }
+
+  function handleGameOutput(a, line) {
+    const info = BD.parseInfo(line);
+    if (info) {
+      engineReady = true;
+      if (!info.bound) a.lines[info.multipv] = info;
+      return;
+    }
+    if (!line.startsWith('bestmove')) return;
+    currentAnalysis = null;
+    const lines = Object.values(a.lines).sort((x, y) => x.multipv - y.multipv);
+    lruSet(reviewCache, a.fen, { lines, depth: a.depth });
+    const j = gameJob;
+    if (!j || j.id !== a.jobId) return;
+    j.evals[j.index] = compactLines(lines);
+    j.index++;
+    stepGameJob();
+  }
+
+  // Lưu kết quả vào ván, nếu ván không bị sửa (rẽ nhánh) trong lúc phân tích
+  function applyJobResult(j) {
+    const game = getGame(j.game.id) || j.game;
+    const samePrefix = j.moves.every((m, i) => game.moves[i] === m);
+    if (!samePrefix || !j.evals.some((e) => e)) return null;
+    game.analysis = { depth: j.depth, evals: j.evals, at: Date.now() };
+    saveGame(game, true);
+    return game;
+  }
+
+  function finishGameJob() {
+    const j = gameJob;
+    gameJob = null;
+    applyJobResult(j);
+    updatePanel({ status: `Game analyzed (d${j.depth})` });
+    afterGameJob(j);
+  }
+
+  function cancelGameJob() {
+    const j = gameJob;
+    if (!j) return;
+    gameJob = null;
+    if (currentAnalysis && currentAnalysis.game) {
+      send({ type: 'SF_STOP' });
+      currentAnalysis = null;
+    }
+    applyJobResult(j); // giữ phần đã phân tích (report hiển thị dạng "partial")
+    updatePanel({ status: 'Game analysis cancelled' });
+    afterGameJob(j);
+  }
+
+  function afterGameJob(j) {
+    updateGameSection();
+    if (j.open || reportGameId === j.game.id) openReport(j.game.id);
+    currentFen = '';
+    if (isEnabled) analyzePosition();
+  }
+
+  function renderGameProgress() {
+    const j = gameJob;
+    const done = j ? j.evals.filter((e) => e).length : 0;
+    if (j) updatePanel({ status: `Analyzing game ${done}/${j.fens.length} (d${j.depth})...` });
+    updateGameSection();
+    if (j && reportGameId === j.game.id && RUI.isOpen()) renderReport();
+  }
+
+  // ============ REPORT WINDOW ============
+
+  function openReport(gameId) {
+    const id = gameId || (recorder.game && recorder.game.moves.length ? recorder.game.id : null) ||
+      (gamesHistory[0] && gamesHistory[0].id);
+    if (!id || !getGame(id)) {
+      updatePanel({ status: 'No recorded game yet' });
+      return;
+    }
+    reportGameId = id;
+    renderReport();
+  }
+
+  function renderReport() {
+    const game = reportGameId && getGame(reportGameId);
+    if (!game) return;
+    const j = gameJob;
+    RUI.render({
+      game,
+      report: reportFor(game),
+      games: listGames(),
+      orientation: playerColor,
+      depth: gameDepth,
+      busy: j && j.game.id === game.id
+        ? { done: j.evals.filter((e) => e).length, total: j.fens.length, depth: j.depth } : null,
+      handlers: {
+        analyze: (gid) => startGameAnalysis(gid, true),
+        cancel: cancelGameJob,
+        select: (gid) => { reportGameId = gid; renderReport(); },
+        close: () => { reportGameId = null; }
+      }
+    });
+  }
+
+  function updateGameSection() {
+    const info = document.getElementById('ch-game-info');
+    const btn = document.getElementById('ch-game-analyze');
+    const bar = document.getElementById('ch-game-progress');
+    if (!info || !btn || !bar) return;
+    const g = recorder.game;
+    const n = g ? g.moves.length : 0;
+    const j = gameJob;
+
+    let text = n ? `${Math.ceil(n / 2)} moves recorded` : 'Waiting for moves...';
+    if (g && g.result && g.result !== '*') text += ` · ${g.result}`;
+    const rep = !j && g ? reportFor(g) : null;
+    if (rep && rep.players.w.accuracy !== null && rep.players.b.accuracy !== null) {
+      text += ` · W ${rep.players.w.accuracy.toFixed(1)}% / B ${rep.players.b.accuracy.toFixed(1)}%`;
+    }
+    info.textContent = text;
+
+    btn.textContent = j ? 'Cancel' : 'Analyze game';
+    btn.disabled = !j && n === 0;
+    bar.hidden = !j;
+    if (j) {
+      const done = j.evals.filter((e) => e).length;
+      bar.querySelector('.ch-gp-fill').style.width = Math.round(done / j.fens.length * 100) + '%';
+    }
+  }
+
   // ============ EVAL BAR ============
 
   let evalBar = null;
@@ -948,6 +1325,7 @@
         clearArrows();
       }
       positionEvalBar();
+      recordPosition();
       if (isEnabled) analyzePosition();
     }, 300);
   }
@@ -998,12 +1376,15 @@
 
   function init() {
     try {
-      chrome.storage.local.get(['enabled', 'brilliantMode', 'brilliantDepth', 'reviewMode', 'reviewDepth'], (result) => {
+      chrome.storage.local.get(['enabled', 'brilliantMode', 'brilliantDepth', 'reviewMode', 'reviewDepth',
+        'gameDepth', 'chGames'], (result) => {
         if (result.enabled !== undefined) isEnabled = result.enabled;
         if (result.brilliantMode !== undefined) brilliantMode = !!result.brilliantMode;
         if (result.brilliantDepth) brilliantDepth = result.brilliantDepth;
         if (result.reviewMode !== undefined) reviewMode = !!result.reviewMode;
         if (result.reviewDepth) reviewDepth = result.reviewDepth;
+        if (result.gameDepth) gameDepth = result.gameDepth;
+        if (Array.isArray(result.chGames)) gamesHistory = result.chGames;
 
         createPanel();
         document.getElementById('ch-enabled').checked = isEnabled;
@@ -1013,6 +1394,7 @@
         applyModeLayout();
         if (reviewMode) renderReviewCard({ state: 'waiting' });
         window.addEventListener('resize', positionEvalBar);
+        window.addEventListener('pagehide', flushSaves);
         window.addEventListener('scroll', positionEvalBar, { capture: true, passive: true });
         initStockfish();
         attachObservers();
