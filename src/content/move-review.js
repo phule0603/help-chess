@@ -53,28 +53,61 @@
     return null;
   }
 
-  // Như findMove nhưng cho phép tới 2 nước (vd. mình đi rồi máy đáp ngay, cả hai lọt vào cùng 1 lần đọc DOM).
+  // Số ô khác nhau giữa 2 bàn cờ. 1 nước đổi tối đa 4 ô (nhập thành) -> dùng để cắt nhánh.
+  function diffSquares(a, b) {
+    let n = 0;
+    for (let i = 0; i < 64; i++) if (a[i] !== b[i]) n++;
+    return n;
+  }
+
+  const MAX_PLIES = 3;
+
+  // Như findMove nhưng cho phép tới 3 nước lọt vào cùng 1 lần đọc DOM
+  // (vd. mình đi, máy đáp ngay, rồi premove của mình chạy luôn). Ưu tiên lời giải ít nước nhất.
+  // lastSquares (tùy chọn): các ô đang highlight nước cuối trên bàn cờ - dùng để chọn đúng thứ tự
+  // khi nhiều thứ tự đi cho cùng thế cờ (vd. Nf3 + e4 hoán vị), để badge gắn đúng quân.
   // -> [{ uci, before, after }, ...] theo thứ tự đi | null
-  function findMoves(prevFen, board) {
+  function findMoves(prevFen, board, lastSquares) {
+    const hint = lastSquares && lastSquares.length ? new Set(lastSquares) : null;
+    if (hint) {
+      const r = searchMoves(prevFen, board, (uci) => hint.has(sqIndex(uci, 0)) && hint.has(sqIndex(uci, 2)));
+      if (r) return r;
+    }
+    return searchMoves(prevFen, board, null);
+  }
+
+  const sqIndex = (uci, i) => (uci.charCodeAt(i + 1) - 49) * 8 + (uci.charCodeAt(i) - 97);
+
+  function searchMoves(prevFen, board, lastOk) {
     const one = findMove(prevFen, board);
-    if (one) return [one];
+    if (one) return !lastOk || lastOk(one.uci) ? [one] : null;
     let prev;
     try { prev = C.parseFen(prevFen); } catch (e) { return null; }
     const target = C.placementOf(board);
     if (C.placementOf(prev.board) === target) return null;
 
-    for (const turn of [prev.turn, C.opposite(prev.turn)]) {
-      const pos = Object.assign({}, prev, { turn });
-      if (turn !== prev.turn) pos.ep = null;
-      if (C.inCheck(pos.board, C.opposite(turn))) continue;
-      for (const u1 of C.legalMoves(pos)) {
-        const mid = C.makeMove(pos, u1);
-        for (const u2 of C.legalMoves(mid)) {
-          const after = C.makeMove(mid, u2);
-          if (C.placementOf(after.board) === target) {
-            return [{ uci: u1, before: pos, after: mid }, { uci: u2, before: mid, after }];
-          }
+    const search = (pos, left, path) => {
+      if (diffSquares(pos.board, board) > 4 * left) return null;
+      for (const uci of C.legalMoves(pos)) {
+        const after = C.makeMove(pos, uci);
+        const step = { uci, before: pos, after };
+        if (left === 1) {
+          if (C.placementOf(after.board) === target && (!lastOk || lastOk(uci))) return path.concat(step);
+        } else {
+          const found = search(after, left - 1, path.concat(step));
+          if (found) return found;
         }
+      }
+      return null;
+    };
+
+    for (let plies = 2; plies <= MAX_PLIES; plies++) {
+      for (const turn of [prev.turn, C.opposite(prev.turn)]) {
+        const pos = Object.assign({}, prev, { turn });
+        if (turn !== prev.turn) pos.ep = null;
+        if (C.inCheck(pos.board, C.opposite(turn))) continue;
+        const found = search(pos, plies, []);
+        if (found) return found;
       }
     }
     return null;

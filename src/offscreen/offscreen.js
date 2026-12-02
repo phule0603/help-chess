@@ -121,13 +121,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'SF_ANALYZE':
       analyze(message);
       break;
-    case 'SF_STOP':
-      pending = null;
-      if (searching && current) {
+    case 'SF_STOP': {
+      // Có id: chỉ dừng đúng lần phân tích đó (không hủy nhầm request mới hơn đã tới trước)
+      const matches = (r) => r && (message.id == null || (r.id === message.id && r.tabId === message.tabId));
+      if (matches(pending)) pending = null;
+      if (searching && matches(current)) {
         current.stopped = true;
         cmd('stop');
       }
       break;
+    }
   }
   sendResponse({ ok: true });
 });

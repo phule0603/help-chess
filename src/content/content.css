@@ -30,6 +30,39 @@
   color: #fff;
 }
 
+.ch-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ch-collapse-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #ccc;
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.ch-collapse-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+/* Thu gọn: chỉ còn header */
+#chess-helper-panel.ch-collapsed .ch-content {
+  display: none;
+}
+
+#chess-helper-panel.ch-collapsed .ch-header {
+  border-bottom: none;
+}
+
 /* Toggle switch */
 .ch-toggle {
   position: relative;

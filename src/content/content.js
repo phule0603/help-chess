@@ -24,6 +24,7 @@
   let analysisDepth = getRandomDepth();
   let playerColor = 'white';
   let panel = null;
+  let panelCollapsed = false;
   let engineReady = false;
   let analysisSeq = 0;
   let currentAnalysis = null; // { id, fen, depth, brilliant, lines: {multipv: info} }
@@ -94,6 +95,7 @@
       case 'SF_READY':
         engineReady = true;
         if (!currentAnalysis) updatePanel({ status: 'Engine ready' });
+        else if (!currentAnalysis.lastOutput) currentAnalysis.sentAt = Date.now(); // tính stall từ lúc engine sẵn sàng
         break;
       case 'SF_OUTPUT':
         if (currentAnalysis && message.id === currentAnalysis.id) handleUCIOutput(message.line);
@@ -126,6 +128,7 @@
   function handleUCIOutput(line) {
     const a = currentAnalysis;
     if (!a) return;
+    a.lastOutput = Date.now();
     if (a.review) { handleReviewOutput(a, line); return; }
     if (a.game) { handleGameOutput(a, line); return; }
 
@@ -189,22 +192,40 @@
     });
   }
 
-  function doAnalyze(fen, depth, brilliant) {
-    currentAnalysis = { id: ++analysisSeq, fen, depth, brilliant, lines: {} };
+  // Gửi 1 lần phân tích cho engine. a: { fen, depth, ...cờ loại (review/game/brilliant) }
+  function startEngine(a, multipv) {
+    a.id = ++analysisSeq;
+    a.lines = {};
+    a.multipv = multipv;
+    a.sentAt = Date.now();
+    a.lastOutput = 0;
+    currentAnalysis = a;
     if (!engineReady) updatePanel({ status: 'Loading engine...' });
-    send({
-      type: 'SF_ANALYZE',
-      id: currentAnalysis.id,
-      fen,
-      depth,
-      multipv: brilliant ? 5 : 3
-    });
+    send({ type: 'SF_ANALYZE', id: a.id, fen: a.fen, depth: a.depth, multipv });
+  }
+
+  function doAnalyze(fen, depth, brilliant) {
+    startEngine({ fen, depth, brilliant }, brilliant ? 5 : 3);
   }
 
   function stopAnalysis() {
     if (gameJob) return; // engine đang phân tích cả ván - không để thao tác khác cắt ngang
-    if (currentAnalysis) send({ type: 'SF_STOP' });
+    if (currentAnalysis) send({ type: 'SF_STOP', id: currentAnalysis.id });
     currentAnalysis = null;
+  }
+
+  // Lệnh tới engine bị thất lạc (service worker bị tắt giữa chừng...) -> không bao giờ có kết quả,
+  // review kẹt ở "Reviewing..." và nước đi không có đánh giá. Gửi lại nếu engine im lặng quá lâu.
+  const STALL_NO_OUTPUT_MS = 4000;   // chưa nhận được dòng nào
+  const STALL_SILENT_MS = 30000;     // đã có output nhưng im lặng quá lâu
+  function checkEngineStall() {
+    const a = currentAnalysis;
+    if (!a || !engineReady) return;
+    const now = Date.now();
+    const stalled = a.lastOutput ? now - a.lastOutput > STALL_SILENT_MS : now - a.sentAt > STALL_NO_OUTPUT_MS;
+    if (!stalled) return;
+    send({ type: 'SF_STOP', id: a.id });
+    startEngine(a, a.multipv);
   }
 
   // ============ BOARD READING ============
@@ -264,7 +285,7 @@
     };
     const error = C.validatePosition(pos);
     if (error) return { error };
-    return { fen: C.toFen(pos), turn };
+    return { fen: C.toFen(pos), turn, highlights };
   }
 
   function colorFromLastMove(arr, highlights) {
@@ -358,10 +379,13 @@
     panel.innerHTML = `
       <div class="ch-header">
         <span class="ch-title">Chess Helper</span>
-        <label class="ch-toggle">
-          <input type="checkbox" id="ch-enabled" checked>
-          <span class="ch-slider"></span>
-        </label>
+        <div class="ch-header-actions">
+          <label class="ch-toggle">
+            <input type="checkbox" id="ch-enabled" checked>
+            <span class="ch-slider"></span>
+          </label>
+          <button type="button" class="ch-collapse-btn" id="ch-collapse" title="Ẩn/hiện menu (Alt+H)">&#9662;</button>
+        </div>
       </div>
       <div class="ch-content">
         <div class="ch-section ch-review-section">
@@ -426,6 +450,18 @@
     `;
     document.body.appendChild(panel);
 
+    document.getElementById('ch-collapse').addEventListener('click', () => {
+      setPanelCollapsed(!panelCollapsed);
+      store({ panelCollapsed });
+    });
+    // Alt+H: ẩn/hiện menu nhanh
+    document.addEventListener('keydown', (e) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.code !== 'KeyH') return;
+      e.preventDefault();
+      setPanelCollapsed(!panelCollapsed);
+      store({ panelCollapsed });
+    });
+
     document.getElementById('ch-enabled').addEventListener('change', (e) => {
       setEnabled(e.target.checked);
       store({ enabled: isEnabled });
@@ -488,6 +524,17 @@
 
   function store(obj) {
     try { chrome.storage.local.set(obj); } catch (err) { /* extension reloaded */ }
+  }
+
+  function setPanelCollapsed(value) {
+    panelCollapsed = !!value;
+    if (!panel) return;
+    panel.classList.toggle('ch-collapsed', panelCollapsed);
+    const btn = document.getElementById('ch-collapse');
+    if (btn) {
+      btn.innerHTML = panelCollapsed ? '&#9656;' : '&#9662;';
+      btn.setAttribute('aria-expanded', String(!panelCollapsed));
+    }
   }
 
   function setEnabled(value) {
@@ -718,7 +765,7 @@
     let fen = read.fen;
     let transition = null;
     // Có thể 2 nước lọt vào cùng 1 lần đọc (máy đáp ngay sau nước của mình)
-    const found = reviewLast ? MR.findMoves(reviewLast.fen, pos.board) : null;
+    const found = reviewLast ? MR.findMoves(reviewLast.fen, pos.board, read.highlights) : null;
     if (found) {
       for (const step of found) {
         const afterFen = C.toFen(step.after);
@@ -772,9 +819,7 @@
     const missing = reviewNeeded(t).find((f) => !cached(f));
     if (!missing) { updatePanel({ status: `Reviewed (d${reviewDepth})` }); return; }
 
-    currentAnalysis = { id: ++analysisSeq, fen: missing, depth: reviewDepth, review: true, lines: {} };
-    if (!engineReady) updatePanel({ status: 'Loading engine...' });
-    send({ type: 'SF_ANALYZE', id: currentAnalysis.id, fen: missing, depth: reviewDepth, multipv: 3 });
+    startEngine({ fen: missing, depth: reviewDepth, review: true }, 3);
   }
 
   function handleReviewOutput(a, line) {
@@ -1062,9 +1107,7 @@
 
     renderGameProgress();
     const fen = j.fens[j.index];
-    currentAnalysis = { id: ++analysisSeq, fen, depth: j.depth, game: true, jobId: j.id, lines: {} };
-    if (!engineReady) updatePanel({ status: 'Loading engine...' });
-    send({ type: 'SF_ANALYZE', id: currentAnalysis.id, fen, depth: j.depth, multipv: 3 });
+    startEngine({ fen, depth: j.depth, game: true, jobId: j.id }, 3);
   }
 
   function handleGameOutput(a, line) {
@@ -1108,7 +1151,7 @@
     if (!j) return;
     gameJob = null;
     if (currentAnalysis && currentAnalysis.game) {
-      send({ type: 'SF_STOP' });
+      send({ type: 'SF_STOP', id: currentAnalysis.id });
       currentAnalysis = null;
     }
     applyJobResult(j); // giữ phần đã phân tích (report hiển thị dạng "partial")
@@ -1404,7 +1447,7 @@
   function init() {
     try {
       chrome.storage.local.get(['enabled', 'brilliantMode', 'brilliantDepth', 'reviewMode', 'reviewDepth',
-        'gameDepth', 'chGames'], (result) => {
+        'gameDepth', 'chGames', 'panelCollapsed'], (result) => {
         if (result.enabled !== undefined) isEnabled = result.enabled;
         if (result.brilliantMode !== undefined) brilliantMode = !!result.brilliantMode;
         if (result.brilliantDepth) brilliantDepth = result.brilliantDepth;
@@ -1417,6 +1460,7 @@
         document.getElementById('ch-enabled').checked = isEnabled;
         document.getElementById('ch-brilliant').checked = brilliantMode;
         document.getElementById('ch-review').checked = reviewMode;
+        setPanelCollapsed(!!result.panelCollapsed);
         renderBrilliantSection(null);
         applyModeLayout();
         if (reviewMode) renderReviewCard({ state: 'waiting' });
@@ -1425,7 +1469,7 @@
         window.addEventListener('scroll', positionEvalBar, { capture: true, passive: true });
         initStockfish();
         attachObservers();
-        setInterval(attachObservers, 1000);
+        setInterval(() => { attachObservers(); checkEngineStall(); }, 1000);
       });
 
       // Đồng bộ khi bật/tắt từ popup
@@ -1436,6 +1480,9 @@
         }
         if (changes.reviewMode && !!changes.reviewMode.newValue !== reviewMode) {
           setReviewMode(!!changes.reviewMode.newValue);
+        }
+        if (changes.panelCollapsed && !!changes.panelCollapsed.newValue !== panelCollapsed) {
+          setPanelCollapsed(!!changes.panelCollapsed.newValue);
         }
       });
     } catch (err) {

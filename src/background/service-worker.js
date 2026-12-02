@@ -40,19 +40,26 @@ async function sendToOffscreen(msg) {
 
 chrome.runtime.onInstalled.addListener(() => { ensureOffscreen().catch(console.error); });
 
+// Chuyển lệnh engine lần lượt theo đúng thứ tự gửi. Nếu chạy song song, SF_STOP có thể tới offscreen
+// sau SF_ANALYZE kế tiếp và hủy luôn lần phân tích mới -> review bị kẹt, nước đi không có đánh giá.
+let engineQueue = Promise.resolve();
+
+function forwardToEngine(message, tabId) {
+  engineQueue = engineQueue
+    .then(() => ensureOffscreen())
+    .then(() => sendToOffscreen(Object.assign({}, message, { tabId })))
+    .catch((err) => {
+      chrome.tabs.sendMessage(tabId, { type: 'SF_ERROR', error: String(err.message || err) }).catch(() => {});
+    });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.target === 'offscreen') return;
 
   // Từ content script
   if (sender.tab) {
     const tabId = sender.tab.id;
-    if (['SF_INIT', 'SF_ANALYZE', 'SF_STOP'].includes(message.type)) {
-      ensureOffscreen()
-        .then(() => sendToOffscreen(Object.assign({}, message, { tabId })))
-        .catch((err) => {
-          chrome.tabs.sendMessage(tabId, { type: 'SF_ERROR', error: String(err.message || err) }).catch(() => {});
-        });
-    }
+    if (['SF_INIT', 'SF_ANALYZE', 'SF_STOP'].includes(message.type)) forwardToEngine(message, tabId);
     return;
   }
 
