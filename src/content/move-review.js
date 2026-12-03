@@ -5,6 +5,9 @@
 //   best (nước engine chọn) / excellent <= 2 / good <= 5 / inaccuracy <= 10 / mistake <= 20 / blunder > 20
 // Ngoài ra: brilliant / great (dùng BrilliantDetector), forced (chỉ có 1 nước hợp lệ),
 //   miss (đang có cơ hội thắng rõ nhưng bỏ lỡ, dù không thua).
+// Mất quân không bù đắp: thang win% bị nén khi thế cờ đã nghiêng hẳn (vd. đang -7.4, bỏ mặc hậu bị ăn
+//   xuống -18 chỉ sụt ~6% win -> Inaccuracy). Nước để mất quân thật (SEE tĩnh, so với nước an toàn nhất)
+//   mà engine xác nhận điểm sụt tương ứng thì nâng mức: mất quân nhẹ -> ít nhất Mistake, mất xe/hậu -> Blunder.
 
 (function (root) {
   'use strict';
@@ -15,6 +18,16 @@
   const THRESHOLDS = { excellent: 2, good: 5, inaccuracy: 10, mistake: 20 };
   const MISS_BEST_WIN = 80;   // nước tốt nhất cho >= 80% win (~ +3.7)
   const MISS_PLAYED_WIN = 60; // nhưng nước đã đi chỉ còn < 60% win
+
+  // Mất quân không bù đắp (xem đầu file). material: vật chất mất (tốt) theo SEE tĩnh so với nước an toàn
+  // nhất; cp: điểm sụt engine xác nhận (centipawn, giới hạn ±capCp để thế đã ngã ngũ / chiếu hết không thổi phồng).
+  const HANG = {
+    capCp: 2000,     // trùng giới hạn của BD.winPct
+    winningCp: 300,  // sau nước đi vẫn hơn >= 3 tốt: vẫn thắng rõ, để thang win% quyết định
+    mistake: { material: 3, cp: 200 },
+    blunder: { material: 5, cp: 400 }
+  };
+  const SEVERITY = { inaccuracy: 1, mistake: 2, miss: 2, blunder: 3 };
 
   const TYPES = {
     brilliant:  { label: 'Brilliant',  symbol: '!!', color: '#1baca6' },
@@ -140,6 +153,19 @@
     return BD.winPct(BD.scoreToCp(s));
   }
 
+  // Mức phạt theo vật chất mất không bù đắp: 'blunder' | 'mistake' | null
+  function hangSeverity(pos, legal, uci, bestCp, playedCp) {
+    if (playedCp >= HANG.winningCp) return null;
+    const cap = (cp) => Math.max(-HANG.capCp, Math.min(HANG.capCp, cp));
+    const cpLoss = cap(bestCp) - cap(playedCp);
+    if (cpLoss < HANG.mistake.cp) return null;
+    // Bỏ mặc quân đang bị đuổi cũng tính: so với nước giữ vật chất tốt nhất, không chỉ quân vừa đi
+    const lost = BD.bestStaticNet(pos, legal) - BD.materialAfter(pos, uci).net;
+    if (lost >= HANG.blunder.material && cpLoss >= HANG.blunder.cp) return 'blunder';
+    if (lost >= HANG.mistake.material) return 'mistake';
+    return null;
+  }
+
   // before: { fen, lines }  (lines MultiPV của thế cờ trước nước đi, đã sắp theo multipv)
   // after:  { fen, lines }  (thế cờ sau nước đi)
   // uci: nước đã đi
@@ -185,6 +211,11 @@
       else if (loss <= THRESHOLDS.inaccuracy) type = 'inaccuracy';
       else if (loss <= THRESHOLDS.mistake) type = 'mistake';
       else type = 'blunder';
+
+      if (type !== special && !isBest && type !== 'blunder') {
+        const hang = hangSeverity(pos, legal, uci, bestCp, playedCp);
+        if (hang && SEVERITY[hang] > (SEVERITY[type] || 0)) type = hang;
+      }
     }
 
     const san = C.toSan(pos, uci, legal);
