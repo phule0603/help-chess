@@ -34,8 +34,10 @@
   const REVIEW_CACHE_MAX = 400;
   const reviewCache = new Map();       // fen -> { lines, depth }
   const reviewTransitions = new Map(); // placement -> { beforeFen, afterFen, uci } (nước dẫn tới thế cờ)
-  let reviewLast = null;               // { fen, placement } thế cờ vừa xử lý
+  let reviewLast = null;               // { fen, placement, trusted } thế cờ vừa xử lý (trusted: suy ra từ nước đi)
+  let reviewAnchor = null;             // thế tin cậy ngay trước 1 lần đọc lạ - lần đọc sau thử nối lại từ đây
   let reviewTarget = null;             // { fen, turn, transition } thế cờ đang hiển thị
+  let reviewBadges = 0;                // số huy hiệu review đang vẽ trên bàn cờ
 
   // Game record / report state
   const GAMES_MAX = 30;
@@ -257,6 +259,12 @@
       if (piece && sq >= 0) arr[sq] = piece;
     });
     return arr;
+  }
+
+  // Đang kéo quân: DOM thiếu quân đang kéo, đọc lúc này ra thế cờ sai. Thả quân sẽ tạo mutation mới.
+  function pieceDragging(board) {
+    board = board || findBoard();
+    return !!(board && board.querySelector('.piece.dragging'));
   }
 
   function getHighlightSquares(board) {
@@ -680,7 +688,7 @@
   // ============ ANALYSIS ============
 
   function analyzePosition() {
-    if (!isEnabled) return;
+    if (!isEnabled || pieceDragging()) return;
 
     const read = getBoardFen();
     if (!read) {
@@ -760,24 +768,34 @@
     const pos = C.parseFen(read.fen);
     const placement = C.placementOf(pos.board);
     const force = currentFen === '';
-    if (!force && reviewLast && reviewLast.placement === placement) return;
+    if (!force && reviewLast && reviewLast.placement === placement) { refreshReviewOverlay(); return; }
 
-    let fen = read.fen;
+    // Tìm nước nối từ thế vừa xử lý (có thể 2-3 nước lọt vào cùng 1 lần đọc: máy đáp ngay sau nước của mình).
+    // Không được thì thử từ thế tin cậy trước lần đọc lạ gần nhất (bàn cờ đọc dở giữa chừng).
+    let found = null;
+    let base = null;
+    for (const b of [reviewLast, reviewAnchor]) {
+      if (!b || b.placement === placement) continue;
+      found = MR.findMoves(b.fen, pos.board, read.highlights);
+      if (found) { base = b; break; }
+    }
+    // Nước đầu do bên KHÔNG tới lượt đi (theo chuỗi nước đã biết): lùi nước, takeback hoặc premove
+    const flipped = !!found && base.trusted && found[0].before.turn !== C.parseFen(base.fen).turn;
+    const known = reviewTransitions.get(placement) || null;
+
     let transition = null;
-    // Có thể 2 nước lọt vào cùng 1 lần đọc (máy đáp ngay sau nước của mình)
-    const found = reviewLast ? MR.findMoves(reviewLast.fen, pos.board, read.highlights) : null;
-    if (found) {
+    if (known && !(found && found.length === 1 && !flipped)) {
+      // Quay lại thế cờ đã biết (lùi/tiến nước trên trang phân tích, takeback...)
+      transition = known;
+    } else if (found) {
+      // Premove: chess.com hiện sẵn quân ở ô đích khi đối phương chưa đi -> chưa phải nước thật, giữ review cũ
+      if (flipped && found.length === 1 && getPageMode() !== 'analysis') { refreshReviewOverlay(); return; }
       for (const step of found) {
-        const afterFen = C.toFen(step.after);
-        transition = { beforeFen: C.toFen(step.before), afterFen, uci: step.uci, mover: step.before.turn };
+        transition = { beforeFen: C.toFen(step.before), afterFen: C.toFen(step.after), uci: step.uci, mover: step.before.turn };
         lruSet(reviewTransitions, C.placementOf(step.after.board), transition);
       }
-      fen = transition.afterFen;
-    } else if (reviewTransitions.has(placement)) {
-      // Quay lại thế cờ đã biết (vd. lùi/tiến nước trên trang phân tích)
-      transition = reviewTransitions.get(placement);
-      fen = transition.afterFen;
     }
+    const fen = transition ? transition.afterFen : read.fen;
     const turn = C.parseFen(fen).turn;
     // Lượt đi suy ra từ nước vừa đi đáng tin hơn đọc DOM
     turnCache = { placement, turn };
@@ -791,7 +809,9 @@
       if (prev && prev.mover === myColor && prev.afterFen === transition.beforeFen) own = prev;
     }
 
-    reviewLast = { fen, placement };
+    // Thế lạ (không nối được nước nào, vd. đọc DOM dở dang): nhớ thế tin cậy trước đó cho lần đọc sau
+    reviewAnchor = !transition && reviewLast && reviewLast.trusted ? reviewLast : null;
+    reviewLast = { fen, placement, trusted: !!transition };
     currentFen = 'review:' + placement;
     reviewTarget = { fen, turn, transition, own };
 
@@ -868,15 +888,27 @@
     const own = classifyTransition(t.own);
 
     clearArrows();
+    reviewBadges = 0;
     const badges = [result, own && (!result || own.uci.slice(2, 4) !== result.uci.slice(2, 4)) ? own : null]
       .filter(Boolean);
     if (badges.length) {
       const svg = createArrowLayer();
-      if (svg) badges.forEach((r) => drawBadge(svg, r.uci.slice(2, 4), r.symbol, r.color));
+      if (svg) {
+        badges.forEach((r) => drawBadge(svg, r.uci.slice(2, 4), r.symbol, r.color));
+        reviewBadges = badges.length;
+      }
     }
 
     if (result) renderReviewCard({ state: 'done', result, afterScore, turn: t.turn, own });
     else renderReviewCard({ state: t.transition ? 'analyzing' : after ? 'nomove' : 'waiting' });
+  }
+
+  // chess.com có thể dựng lại phần tử bàn cờ (resize, đổi layout, kết thúc ván...) và xóa lớp SVG của
+  // extension trong khi thế cờ không đổi -> huy hiệu biến mất. Vẽ lại nếu lớp SVG không còn trên trang.
+  function refreshReviewOverlay() {
+    if (!isEnabled || !reviewMode || gameJob || !reviewTarget || !reviewBadges) return;
+    if (arrowSvg && arrowSvg.isConnected) return;
+    renderReview(reviewTarget);
   }
 
   // Điểm theo góc nhìn quân trắng: "+1.2", "-0.4", "#3", "#-2", "1-0"
@@ -921,7 +953,7 @@
 
   function recordPosition() {
     const board = findBoard();
-    if (!board || board.querySelector('.piece.dragging')) return; // đang kéo quân: thế cờ chưa đổi
+    if (!board || pieceDragging(board)) return;
     const read = getBoardFen();
     if (!read || read.error) return;
     if (!recorder.game && !resumeTried) {
@@ -1469,7 +1501,7 @@
         window.addEventListener('scroll', positionEvalBar, { capture: true, passive: true });
         initStockfish();
         attachObservers();
-        setInterval(() => { attachObservers(); checkEngineStall(); }, 1000);
+        setInterval(() => { attachObservers(); checkEngineStall(); refreshReviewOverlay(); }, 1000);
       });
 
       // Đồng bộ khi bật/tắt từ popup
